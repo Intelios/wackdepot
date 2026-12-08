@@ -11,29 +11,44 @@ pub struct Remote {
     pub push_url: String,
 }
 
+/// All configured remotes in one `git remote -v` — not the 1 + 2-per-remote
+/// subprocesses `remote get-url` would cost, since this runs on every refresh.
 pub fn list(repo: &Path) -> Result<Vec<Remote>, String> {
     let git = Git::new(repo);
-    git.run(["remote"])?
-        .stdout
-        .lines()
-        .map(|name| {
-            let fetch_url = git
-                .run(["remote", "get-url", "--", name])?
-                .stdout
-                .trim()
-                .to_string();
-            let push_url = git
-                .run(["remote", "get-url", "--push", "--", name])?
-                .stdout
-                .trim()
-                .to_string();
-            Ok(Remote {
+    let out = git.run(["remote", "-v"])?;
+    // Lines look like "origin\thttps://… (fetch)" — one or two per remote,
+    // adjacent. Without a configured pushurl git prints the fetch URL for
+    // the push line too, so the last line of each kind wins cleanly.
+    let mut fetch: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut push: std::collections::HashMap<&str, &str> = std::collections::HashMap::new();
+    let mut order: Vec<&str> = Vec::new();
+    for line in out.stdout.lines() {
+        let Some((name_url, kind)) = line.split_once(' ') else {
+            continue;
+        };
+        let Some((name, url)) = name_url.split_once('\t') else {
+            continue;
+        };
+        if !order.contains(&name) {
+            order.push(name);
+        }
+        if kind.trim() == "(fetch)" {
+            fetch.insert(name, url);
+        } else if kind.trim() == "(push)" {
+            push.insert(name, url);
+        }
+    }
+    Ok(order
+        .into_iter()
+        .filter_map(|name| {
+            let fetch_url = fetch.get(name)?.to_string();
+            Some(Remote {
                 name: name.to_string(),
-                fetch_url,
-                push_url,
+                fetch_url: fetch_url.clone(),
+                push_url: push.get(name).map(|u| u.to_string()).unwrap_or(fetch_url),
             })
         })
-        .collect()
+        .collect())
 }
 
 pub fn ensure_publishable(git: &Git) -> Result<(), String> {

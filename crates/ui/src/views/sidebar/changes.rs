@@ -3,6 +3,9 @@
 //! positioned and keyed by path, so when a file moves group it glides there
 //! (FLIP) instead of jumping.
 
+use std::collections::HashSet;
+use std::sync::Arc;
+
 use gpui::{
     AnyElement, App, ClickEvent, Context, FontWeight, IntoElement, MouseButton, MouseDownEvent,
     ParentElement, Styled, Window, div, prelude::*, px,
@@ -30,17 +33,64 @@ struct Row {
     h: f32,
 }
 
+/// Past this many rows the FLIP glides and entrance tweens switch off:
+/// they're invisible in a list that long, and spring bookkeeping for
+/// thousands of rows is its own cost. Scrolling, selecting and rendering
+/// all stay live — rows just stop gliding.
+const ANIMATE_MAX_ROWS: usize = 400;
+
+/// The laid-out rows for one snapshot + collapse state, built once and
+/// reused every frame until either changes. Before this cache the list
+/// rebuilt — and cloned — every row's key on every frame, and compared
+/// the FLIP maps by scanning rows quadratically.
+pub(super) struct Layout {
+    /// The snapshot these rows came from — also the cache key (compared
+    /// by `Arc` identity); holding it keeps the pointer stable.
+    snap: Arc<crate::model::Snapshot>,
+    collapsed: u8,
+    rows: Arc<Vec<Row>>,
+    total: f32,
+    /// Under the animation cap when built.
+    animate: bool,
+    /// Rows with no position in the previous layout — they animate in.
+    /// Empty when `animate` is off.
+    fresh: HashSet<RowKey>,
+    /// Built before the first paint finished — fresh rows stagger in.
+    entrance: bool,
+}
+
 /// The pseudo-bucket standing in for the merged Changes group in
 /// `RowKey::Group` and `collapsed` — the real buckets merged into it.
 const CHANGES_GROUP: Bucket = Bucket::Unstaged;
 
 impl SidebarView {
-    /// Every row's key and position, top to bottom.
-    fn changes_layout(&self, cx: &Context<Self>) -> (Vec<Row>, f32) {
+    fn collapsed_mask(&self) -> u8 {
+        let mut mask = 0u8;
+        for b in [Bucket::Conflicted, CHANGES_GROUP] {
+            if self.collapsed.contains(&b) {
+                mask |= 1 << (b as u8);
+            }
+        }
+        mask
+    }
+
+    /// The rows for the current snapshot, rebuilding only when the
+    /// snapshot or the collapsed groups changed. FLIP comparisons run
+    /// here — once per layout, not once per frame.
+    fn ensure_layout(&mut self, cx: &Context<Self>) -> Arc<Vec<Row>> {
         let model = self.model.read(cx);
-        let conflicts = model.snap.bucket(Bucket::Conflicted).len();
+        let snap = model.snap.clone();
+        let mask = self.collapsed_mask();
+        if let Some(c) = &self.layout_cache
+            && Arc::ptr_eq(&c.snap, &snap)
+            && c.collapsed == mask
+        {
+            return c.rows.clone();
+        }
+
+        let files = model.files();
         let mut rows = Vec::new();
-        let mut y = 0.0;
+        let mut y = 0.0f32;
         let group = |b: Bucket,
                      files: &[(Bucket, wackdepot_core::status::FileChange)],
                      rows: &mut Vec<Row>,
@@ -69,17 +119,73 @@ impl SidebarView {
                 *y += metrics::ROW_H;
             }
         };
-        if conflicts > 0 {
-            let list: Vec<(Bucket, wackdepot_core::status::FileChange)> = model
-                .snap
-                .bucket(Bucket::Conflicted)
+        if let Some(s) = snap.status.as_ref()
+            && !s.conflicted.is_empty()
+        {
+            let list: Vec<(Bucket, wackdepot_core::status::FileChange)> = s
+                .conflicted
                 .iter()
                 .map(|f| (Bucket::Conflicted, f.clone()))
                 .collect();
             group(Bucket::Conflicted, &list, &mut rows, &mut y);
         }
-        group(CHANGES_GROUP, &model.commit_files(), &mut rows, &mut y);
-        (rows, y)
+        group(CHANGES_GROUP, &files.rows, &mut rows, &mut y);
+
+        let animate = rows.len() < ANIMATE_MAX_ROWS;
+        // FLIP: rows that existed before start where they were. A path
+        // identifies its row across buckets (staging moves it Unstaged →
+        // Staged), so positions track by path, not by full key.
+        let mut fresh = HashSet::new();
+        if let Some(old) = &self.layout_cache {
+            let old_files: std::collections::HashMap<&str, f32> = old
+                .rows
+                .iter()
+                .filter_map(|r| match &r.key {
+                    RowKey::File(p, _) => Some((p.as_str(), r.y)),
+                    RowKey::Group(_) => None,
+                })
+                .collect();
+            let old_groups: std::collections::HashMap<Bucket, f32> = old
+                .rows
+                .iter()
+                .filter_map(|r| match &r.key {
+                    RowKey::Group(b) => Some((*b, r.y)),
+                    RowKey::File(..) => None,
+                })
+                .collect();
+            for r in &rows {
+                let old_y = match &r.key {
+                    RowKey::File(p, _) => old_files.get(p.as_str()).copied(),
+                    RowKey::Group(b) => old_groups.get(b).copied(),
+                };
+                match old_y {
+                    Some(oy) if animate && (oy - r.y).abs() > 0.5 => {
+                        self.motion
+                            .kick(("dy", id(&r.key)), oy - r.y, 0.0, spring::FLY);
+                    }
+                    None => {
+                        fresh.insert(r.key.clone());
+                    }
+                    _ => {}
+                }
+            }
+        } else {
+            fresh = rows.iter().map(|r| r.key.clone()).collect();
+        }
+        if !animate {
+            fresh.clear();
+        }
+        let rows = Arc::new(rows);
+        self.layout_cache = Some(Layout {
+            snap,
+            collapsed: mask,
+            rows: rows.clone(),
+            total: y,
+            animate,
+            fresh,
+            entrance: !self.seen,
+        });
+        rows
     }
 
     /// The files in display order (for keyboard movement).
@@ -96,32 +202,41 @@ impl SidebarView {
             );
         }
         if !self.collapsed.contains(&CHANGES_GROUP) {
-            out.extend(
-                model
-                    .commit_files()
-                    .into_iter()
-                    .map(|(b, f)| (f.path.clone(), b)),
-            );
+            out.extend(model.files().rows.iter().map(|(b, f)| (f.path.clone(), *b)));
         }
         out
     }
 
     pub(super) fn step_file(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let files = self.visible_files(cx);
-        if files.is_empty() {
+        // Step along the cached layout's file rows directly — cloning the
+        // whole visible-file list per keypress is a cost big repos feel.
+        let Some(cache) = &self.layout_cache else {
+            return;
+        };
+        let file_rows: Vec<&RowKey> = cache
+            .rows
+            .iter()
+            .filter_map(|r| match &r.key {
+                k @ RowKey::File(..) => Some(k),
+                RowKey::Group(_) => None,
+            })
+            .collect();
+        if file_rows.is_empty() {
             return;
         }
         let current = match &self.model.read(cx).selection {
-            Some(Selection::File { path, bucket }) => {
-                files.iter().position(|(p, b)| p == path && b == bucket)
-            }
+            Some(Selection::File { path, bucket }) => file_rows
+                .iter()
+                .position(|k| **k == RowKey::File(path.clone(), *bucket)),
             _ => None,
         };
         let next = match current {
-            Some(i) => (i as isize + delta).clamp(0, files.len() as isize - 1) as usize,
+            Some(i) => (i as isize + delta).clamp(0, file_rows.len() as isize - 1) as usize,
             None => 0,
         };
-        let (path, bucket) = files[next].clone();
+        let RowKey::File(path, bucket) = file_rows[next].clone() else {
+            return;
+        };
         self.model.update(cx, |m, cx| {
             m.select(Some(Selection::File { path, bucket }), cx)
         });
@@ -132,11 +247,11 @@ impl SidebarView {
         let Some(Selection::File { path, bucket }) = self.model.read(cx).selection.clone() else {
             return;
         };
-        let (rows, _) = self.changes_layout(cx);
-        let Some(row) = rows
-            .iter()
-            .find(|r| r.key == RowKey::File(path.clone(), bucket))
-        else {
+        let target = RowKey::File(path, bucket);
+        let Some(cache) = &self.layout_cache else {
+            return;
+        };
+        let Some(row) = cache.rows.iter().find(|r| r.key == target) else {
             return;
         };
         let view_h = f32::from(self.scroll.bounds().size.height);
@@ -277,12 +392,9 @@ impl SidebarView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
-        let model = self.model.read(cx);
-        let snap = model.snap.clone();
-        let loaded = model.loaded;
-        let selected_files = model.selected_files.clone();
-
-        if loaded && snap.changed_count() == 0 {
+        let loaded = self.model.read(cx).loaded;
+        let changed = self.model.read(cx).snap.changed_count();
+        if loaded && changed == 0 {
             return div()
                 .flex_1()
                 .min_h_0()
@@ -297,33 +409,20 @@ impl SidebarView {
                 .into_any_element();
         }
 
-        let commit_files = self.model.read(cx).commit_files();
-        let (rows, total) = self.changes_layout(cx);
-        // FLIP: rows that moved since the last layout start where they were.
-        let mut moved_from: std::collections::HashMap<String, f32> =
-            std::collections::HashMap::new();
-        for (k, y) in &self.prev_y {
-            if let RowKey::File(p, _) = k
-                && !rows.iter().any(|r| &r.key == k)
-            {
-                moved_from.insert(p.clone(), *y);
-            }
-        }
-        for r in &rows {
-            let old = self.prev_y.get(&r.key).copied().or_else(|| match &r.key {
-                RowKey::File(p, _) => moved_from.get(p).copied(),
-                _ => None,
-            });
-            if let Some(old) = old
-                && (old - r.y).abs() > 0.5
-            {
-                self.motion
-                    .kick(("dy", id(&r.key)), old - r.y, 0.0, spring::FLY);
-            }
-        }
-        let first_layout = !self.seen && loaded;
+        let rows = self.ensure_layout(cx);
+        let Some(layout) = &self.layout_cache else {
+            return div().flex_1().into_any_element();
+        };
+        let (total, animate, entrance) = (layout.total, layout.animate, layout.entrance);
+        let fresh: std::collections::HashSet<u64> = layout.fresh.iter().map(id).collect();
+        let model = self.model.read(cx);
+        let snap = model.snap.clone();
+        let files = model.files();
+        let selected_files = model.selected_files.clone();
+        let loaded = model.loaded;
 
-        // Only rows near the viewport are built.
+        // Only rows near the viewport are built — motion sampling happens
+        // after the cull, so a 10k-row list costs the visible dozen.
         let view_h = f32::from(self.scroll.bounds().size.height);
         let top = -f32::from(self.scroll.offset().y);
         let (lo, hi) = if view_h > 0.0 {
@@ -334,38 +433,45 @@ impl SidebarView {
 
         let mut children: Vec<AnyElement> = Vec::new();
         for (i, r) in rows.iter().enumerate() {
-            let dy = self.motion.spring(("dy", id(&r.key)), 0.0, spring::FLY);
+            // A row in flight may be offset toward its old position — cull
+            // on the layout position (the envelope of both).
+            if r.y + r.h < lo - 200.0 || r.y > hi + 200.0 {
+                continue;
+            }
+            let (dy, opacity, dx) = if !animate {
+                (0.0, 1.0, 0.0)
+            } else {
+                let dy = self.motion.spring(("dy", id(&r.key)), 0.0, spring::FLY);
+                let is_fresh = fresh.contains(&id(&r.key));
+                let delay = if entrance {
+                    (i.min(10) as f32) * 24.0
+                } else {
+                    0.0
+                };
+                if is_fresh && loaded {
+                    (
+                        dy,
+                        self.motion
+                            .tween_from(("in", id(&r.key)), 0.0, 1.0, 200.0, delay, EASE),
+                        self.motion
+                            .tween_from(("inx", id(&r.key)), 8.0, 0.0, 240.0, delay, EASE),
+                    )
+                } else {
+                    (
+                        dy,
+                        self.motion.tween(("in", id(&r.key)), 1.0, 1.0, EASE),
+                        self.motion.tween(("inx", id(&r.key)), 0.0, 1.0, EASE),
+                    )
+                }
+            };
             let y = r.y + dy;
             if y + r.h < lo || y > hi {
                 continue;
             }
-            let fresh = !self.prev_y.contains_key(&r.key)
-                && !moved_from.contains_key(match &r.key {
-                    RowKey::File(p, _) => p.as_str(),
-                    RowKey::Group(_) => "",
-                });
-            let delay = if first_layout {
-                (i.min(10) as f32) * 24.0
-            } else {
-                0.0
-            };
-            let (opacity, dx) = if fresh && (self.seen || first_layout) {
-                (
-                    self.motion
-                        .tween_from(("in", id(&r.key)), 0.0, 1.0, 200.0, delay, EASE),
-                    self.motion
-                        .tween_from(("inx", id(&r.key)), 8.0, 0.0, 240.0, delay, EASE),
-                )
-            } else {
-                (
-                    self.motion.tween(("in", id(&r.key)), 1.0, 1.0, EASE),
-                    self.motion.tween(("inx", id(&r.key)), 0.0, 1.0, EASE),
-                )
-            };
             let el = match &r.key {
                 RowKey::Group(b) => {
                     let n = if *b == CHANGES_GROUP {
-                        commit_files.len()
+                        files.rows.len()
                     } else {
                         snap.bucket(*b).len()
                     };
@@ -379,10 +485,7 @@ impl SidebarView {
                             .find(|f| &f.path == path)
                             .cloned()
                     } else {
-                        commit_files
-                            .iter()
-                            .find(|(_, f)| &f.path == path)
-                            .map(|(_, f)| f.clone())
+                        files.pos.get(path).map(|i| files.rows[*i].1.clone())
                     };
                     match change {
                         Some(change) => self
@@ -405,7 +508,6 @@ impl SidebarView {
             );
         }
         if loaded {
-            self.prev_y = rows.iter().map(|r| (r.key.clone(), r.y)).collect();
             self.seen = true;
         }
 
@@ -449,12 +551,11 @@ impl SidebarView {
         // The merged group's master checkbox: off when nothing will
         // commit, on when everything does, dash between.
         let master = if b == CHANGES_GROUP {
-            let partials = model.partials();
+            let files = model.files();
             let included = model.included_count();
-            let partial = model
-                .commit_files()
-                .iter()
-                .any(|(_, f)| !model.excluded.contains(&f.path) && partials.contains(&f.path));
+            let partial = files.rows.iter().any(|(_, f)| {
+                !model.excluded.contains(&f.path) && files.partials.contains(&f.path)
+            });
             let state = if included == 0 {
                 Check::Off
             } else if included < n || partial {
@@ -554,7 +655,7 @@ impl SidebarView {
         let t = cx.theme().clone();
         let model = self.model.read(cx);
         let excluded = model.excluded.contains(path);
-        let partial = model.partials().contains(path);
+        let partial = model.files().partials.contains(path);
         let check = if b == Bucket::Conflicted || excluded {
             Check::Off
         } else if partial {

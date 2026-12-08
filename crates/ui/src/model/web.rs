@@ -3,7 +3,7 @@
 //! from (origin, then upstream, then the first remote), which is also the
 //! one GitHub Desktop views.
 
-use std::path::Path;
+use wackdepot_core::remote::Remote;
 
 /// What "View on GitHub" points at.
 #[derive(Clone, Debug)]
@@ -17,9 +17,10 @@ pub enum GitHubTarget {
 }
 
 /// The repository's web URL (`https://github.com/owner/name`), when any
-/// remote points at github.com.
-pub fn repository_url(repo: &Path) -> Option<String> {
-    let mut remotes = wackdepot_core::remote::list(repo).ok()?;
+/// remote points at github.com. Takes the already-loaded remote list —
+/// the snapshot reads it once per refresh, not once per consumer.
+pub fn repository_url(remotes: &[Remote]) -> Option<String> {
+    let mut remotes: Vec<&Remote> = remotes.iter().collect();
     // The clone source first: that's the fork (or the repo itself), not an
     // upstream the user probably can't push to. Then the rest, stable.
     remotes.sort_by_key(|r| {
@@ -68,49 +69,40 @@ fn url_path(name: &str) -> String {
 mod tests {
     use super::*;
 
-    fn repo() -> (tempfile::TempDir, wackdepot_core::Git) {
-        let dir = tempfile::tempdir().unwrap();
-        let git = wackdepot_core::Git::new(dir.path());
-        git.run(["init", "-b", "main"]).unwrap();
-        (dir, git)
+    fn remote(name: &str, url: &str) -> Remote {
+        Remote {
+            name: name.to_string(),
+            fetch_url: url.to_string(),
+            push_url: url.to_string(),
+        }
     }
 
     #[test]
     fn prefers_origin_then_upstream_then_any_remote() {
-        let (dir, git) = repo();
-        git.run(["remote", "add", "fork", "git@github.com:me/fork.git"])
-            .unwrap();
-        git.run([
-            "remote",
-            "add",
-            "upstream",
-            "https://github.com/them/project.git",
-        ])
-        .unwrap();
+        let remotes = vec![
+            remote("fork", "git@github.com:me/fork.git"),
+            remote("upstream", "https://github.com/them/project.git"),
+        ];
         assert_eq!(
-            repository_url(dir.path()).as_deref(),
+            repository_url(&remotes).as_deref(),
             Some("https://github.com/them/project")
         );
-        git.run(["remote", "add", "origin", "https://github.com/me/project"])
-            .unwrap();
+        let remotes = vec![
+            remote("fork", "git@github.com:me/fork.git"),
+            remote("upstream", "https://github.com/them/project.git"),
+            remote("origin", "https://github.com/me/project"),
+        ];
         assert_eq!(
-            repository_url(dir.path()).as_deref(),
+            repository_url(&remotes).as_deref(),
             Some("https://github.com/me/project")
         );
     }
 
     #[test]
     fn skips_non_github_remotes_and_reports_none() {
-        let (dir, git) = repo();
-        assert_eq!(repository_url(dir.path()), None);
-        git.run([
-            "remote",
-            "add",
-            "origin",
-            "https://gitlab.example.com/a/b.git",
-        ])
-        .unwrap();
-        assert_eq!(repository_url(dir.path()), None);
+        assert_eq!(repository_url(&[]), None);
+        let remotes = vec![remote("origin", "https://gitlab.example.com/a/b.git")];
+        assert_eq!(repository_url(&remotes), None);
     }
 
     #[test]

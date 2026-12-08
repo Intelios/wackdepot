@@ -16,6 +16,15 @@ use crate::git::Git;
 /// like binary so a giant file can't wedge the UI.
 const MAX_TEXT_BYTES: u64 = 512 * 1024;
 
+/// A patch bigger than this is never parsed or rendered — it goes to the
+/// oversized stub. Output capture is the cheap part; parsing, word-diffing
+/// and laying out hundreds of thousands of lines is what wedges the app.
+const MAX_PATCH_BYTES: usize = 2 * 1024 * 1024;
+
+/// Same cap counted in lines, for small-line files that slip under the byte
+/// cap with far more rows than anyone scrolls.
+const MAX_PATCH_LINES: usize = 25_000;
+
 /// Which side of a file to diff: worktree-vs-index or index-vs-HEAD.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DiffSide {
@@ -36,6 +45,9 @@ pub enum DiffFileStatus {
     Renamed,
     /// A binary file (or one too large to treat as text); `hunks` is empty.
     Binary,
+    /// A text file whose patch outgrew [`MAX_PATCH_BYTES`]/[`MAX_PATCH_LINES`]
+    /// — text, but never parsed; `hunks` is empty.
+    Oversized,
     /// An unmerged path: hunks show the worktree file with its conflict
     /// markers — not an applyable patch.
     Conflicted,
@@ -175,6 +187,47 @@ pub fn diff(repo: &Path, file: &str, side: DiffSide) -> Result<FileDiff, String>
     diff_with(repo, file, side, &DiffOptions::default())
 }
 
+/// The oversized stub for `path` — a text file whose patch was never
+/// parsed because it outgrew the caps.
+fn oversized_stub(path: &str, new_path: Option<String>) -> FileDiff {
+    let mut stub = FileDiff::stub(path, DiffFileStatus::Oversized);
+    stub.new_path = new_path.or_else(|| Some(path.to_string()));
+    stub.is_binary = false;
+    stub
+}
+
+/// Parse unified-diff text with the payload caps: a patch over
+/// [`MAX_PATCH_BYTES`] or whose hunks exceed [`MAX_PATCH_LINES`] lines
+/// collapses to an [`DiffFileStatus::Oversized`] stub, so no pathological
+/// file can flood the UI with rows. A single-file patch over the byte cap
+/// isn't even parsed — byte counting is free, parsing isn't.
+pub fn parse_diff_capped(text: &str) -> Vec<FileDiff> {
+    let mut files = Vec::new();
+    for mut d in parse_diff(text) {
+        let lines: usize = d.hunks.iter().map(|h| h.lines.len()).sum();
+        if lines > MAX_PATCH_LINES {
+            d = oversized_stub(d.path(), d.new_path.clone());
+        }
+        files.push(d);
+    }
+    files
+}
+
+/// The diff of one file, capped: raw output over the byte cap never reaches
+/// the parser at all.
+fn parse_one_capped(text: &str) -> Option<FileDiff> {
+    if text.len() > MAX_PATCH_BYTES {
+        // The path lives in the patch header — cheap enough to scrape from
+        // the first `diff --git` line without parsing the body.
+        let first = text.lines().next().unwrap_or("");
+        let rest = first.strip_prefix("diff --git ").unwrap_or("");
+        let (_, b) = split_ab_paths(rest);
+        let path = b.as_deref().unwrap_or("").to_string();
+        return Some(oversized_stub(&path, b));
+    }
+    parse_diff_capped(text).into_iter().next()
+}
+
 /// [`diff`] with explicit [`DiffOptions`].
 pub fn diff_with(
     repo: &Path,
@@ -190,7 +243,13 @@ pub fn diff_with(
     opts.push_args(&mut args);
     args.extend(["--".into(), file.to_string()]);
     let out = g.run(args)?;
-    if let Some(d) = parse_diff(&out.stdout).into_iter().next() {
+    if let Some(mut d) = parse_one_capped(&out.stdout) {
+        // The scraped path of an over-cap patch is advisory; the caller
+        // knows exactly which file it asked about.
+        if d.status == DiffFileStatus::Oversized {
+            d.old_path = Some(file.to_string());
+            d.new_path = Some(file.to_string());
+        }
         return Ok(d);
     }
 
@@ -478,6 +537,9 @@ fn untracked_diff(path: &Path, rel: &str) -> Result<FileDiff, String> {
     }
 
     let text = String::from_utf8_lossy(&bytes);
+    if text.lines().count() > MAX_PATCH_LINES {
+        return Ok(oversized_stub(rel, Some(rel.to_string())));
+    }
     let mut patch = String::new();
     patch.push_str(&format!(
         "diff --git a/{0} b/{0}\nnew file mode 100644\n",
@@ -643,10 +705,22 @@ pub fn diff_commit_file(
     }
     args.push(path.to_string());
     let out = g.run(args)?;
-    Ok(parse_diff(&out.stdout)
-        .into_iter()
-        .find(|d| d.path() == path || d.old_path.as_deref() == Some(path))
-        .unwrap_or_else(|| FileDiff::stub(path, DiffFileStatus::Binary)))
+    let found = parse_one_capped(&out.stdout)
+        .filter(|d| {
+            d.path() == path
+                || d.old_path.as_deref() == Some(path)
+                || d.status == DiffFileStatus::Oversized
+        })
+        .unwrap_or_else(|| FileDiff::stub(path, DiffFileStatus::Binary));
+    // An over-cap patch's scraped path is advisory; the caller asked about
+    // exactly this file (rename pairing included).
+    if found.status == DiffFileStatus::Oversized {
+        let mut found = found;
+        found.new_path = Some(path.to_string());
+        found.old_path = Some(old_path.unwrap_or(path).to_string());
+        return Ok(found);
+    }
+    Ok(found)
 }
 
 /// One file touched by a commit, with its line counts — the commit view's
@@ -1162,6 +1236,63 @@ Binary files a/pic.png and b/pic.png differ
         assert_eq!(d.status, DiffFileStatus::Binary);
         assert!(d.is_binary);
         assert!(d.hunks.is_empty());
+    }
+
+    #[test]
+    fn overlong_untracked_file_is_oversized_not_flooded() {
+        let (dir, _g) = temp_repo();
+        // Under the 512KB byte cap but far over the line cap: many tiny lines.
+        let text = "x\n".repeat(MAX_PATCH_LINES + 50);
+        assert!(text.len() < 512 * 1024);
+        std::fs::write(dir.path().join("long.txt"), text).unwrap();
+        let d = diff(dir.path(), "long.txt", DiffSide::Unstaged).unwrap();
+        assert_eq!(d.status, DiffFileStatus::Oversized);
+        assert!(!d.is_binary);
+        assert!(d.hunks.is_empty());
+    }
+
+    #[test]
+    fn byte_capped_patch_is_oversized_without_parsing() {
+        let (dir, g) = temp_repo();
+        write_file(dir.path(), "big.txt", "seed\n");
+        g.run(["add", "big.txt"]).unwrap();
+        commit(dir.path(), "init", "").unwrap();
+        // A working-tree file just over the byte cap: git happily diffs it,
+        // but the patch never reaches the parser.
+        let mut lines = vec!["seed".to_string()];
+        for i in 0..90_000 {
+            lines.push(format!("line content number {i} with some padding"));
+        }
+        write_file(dir.path(), "big.txt", &(lines.join("\n") + "\n"));
+        let d = diff(dir.path(), "big.txt", DiffSide::Unstaged).unwrap();
+        assert_eq!(d.status, DiffFileStatus::Oversized);
+        assert!(!d.is_binary);
+        assert!(d.hunks.is_empty());
+        assert_eq!(d.path(), "big.txt");
+        // Same through a commit diff.
+        stage_all(dir.path()).unwrap();
+        commit(dir.path(), "big", "").unwrap();
+        let sha = g
+            .run(["rev-parse", "HEAD"])
+            .unwrap()
+            .stdout
+            .trim()
+            .to_string();
+        let d =
+            diff_commit_file(dir.path(), &sha, "big.txt", None, &DiffOptions::default()).unwrap();
+        assert_eq!(d.status, DiffFileStatus::Oversized);
+    }
+
+    #[test]
+    fn ordinary_diffs_stay_under_the_caps() {
+        let (dir, g) = temp_repo();
+        write_file(dir.path(), "f.txt", "a\nb\nc\n");
+        g.run(["add", "f.txt"]).unwrap();
+        commit(dir.path(), "init", "").unwrap();
+        write_file(dir.path(), "f.txt", "a\nB\nc\n");
+        let d = diff(dir.path(), "f.txt", DiffSide::Unstaged).unwrap();
+        assert_eq!(d.status, DiffFileStatus::Modified);
+        assert_eq!(d.hunks.len(), 1);
     }
 
     #[test]

@@ -84,6 +84,10 @@ impl Git {
     fn command(&self) -> Command {
         let mut cmd = Command::new("git");
         cmd.env("GIT_TERMINAL_PROMPT", "0")
+            // Read-only commands may otherwise take index.lock just to
+            // refresh stat info — and race a stage/commit the user just
+            // clicked. Writes take the locks they actually need regardless.
+            .env("GIT_OPTIONAL_LOCKS", "0")
             .arg("-C")
             .arg(&self.repo)
             .stdin(Stdio::null());
@@ -215,6 +219,7 @@ where
     let args: Vec<S> = args.into_iter().collect();
     let mut cmd = Command::new("git");
     cmd.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .args(&args)
         .stdin(Stdio::null());
     let out = finish(cmd.output())?;
@@ -288,6 +293,12 @@ fn spawn_err(e: std::io::Error) -> String {
     format!("Couldn't launch git — {e}. Is it installed?")
 }
 
+/// A streaming command whose output stops for this long is killed — a
+/// stuck network or an SSH prompt nobody can answer would otherwise wedge
+/// the op lane forever. Generous because a big pack step can be quiet for
+/// a while; this is a hang detector, not a deadline.
+const STALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+
 /// Run `cmd` with stdout collected on a helper thread and stderr read here,
 /// line by line (split on `\r` and `\n`), into `on_line`.
 pub(crate) fn stream(mut cmd: Command, on_line: &mut dyn FnMut(&str)) -> Result<GitOutput, String> {
@@ -300,24 +311,51 @@ pub(crate) fn stream(mut cmd: Command, on_line: &mut dyn FnMut(&str)) -> Result<
         let _ = stdout.read_to_end(&mut buf);
         buf
     });
-    let mut stderr = child.stderr.take().expect("piped stderr");
-    let mut all = Vec::new();
-    let mut pending = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        let n = match stderr.read(&mut chunk) {
-            Ok(0) | Err(_) => break,
-            Ok(n) => n,
-        };
-        all.extend_from_slice(&chunk[..n]);
-        for &b in &chunk[..n] {
-            if b == b'\r' || b == b'\n' {
-                if !pending.is_empty() {
-                    on_line(&String::from_utf8_lossy(&pending));
-                    pending.clear();
+    // stderr is pumped on its own thread into a channel, so the wait below
+    // can time out: a child that goes quiet forever is killed rather than
+    // blocking the caller (and everything queued behind it) indefinitely.
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let (tx, rx) = std::sync::mpsc::channel::<Vec<u8>>();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 4096];
+        loop {
+            match stderr_pipe.read(&mut chunk) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => {
+                    if tx.send(chunk[..n].to_vec()).is_err() {
+                        return;
+                    }
                 }
-            } else {
-                pending.push(b);
+            }
+        }
+    });
+    let mut all: Vec<u8> = Vec::new();
+    let mut pending: Vec<u8> = Vec::new();
+    let feed =
+        |bytes: &[u8], all: &mut Vec<u8>, pending: &mut Vec<u8>, on_line: &mut dyn FnMut(&str)| {
+            all.extend_from_slice(bytes);
+            for &b in bytes {
+                if b == b'\r' || b == b'\n' {
+                    if !pending.is_empty() {
+                        on_line(&String::from_utf8_lossy(pending));
+                        pending.clear();
+                    }
+                } else {
+                    pending.push(b);
+                }
+            }
+        };
+    let mut stalled = false;
+    loop {
+        match rx.recv_timeout(STALL_TIMEOUT) {
+            Ok(bytes) => feed(&bytes, &mut all, &mut pending, on_line),
+            // The pump thread dropped its sender: stderr hit EOF — the
+            // child is done (or close to it). Fall through to wait().
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                stalled = true;
+                let _ = child.kill();
+                break;
             }
         }
     }
@@ -326,6 +364,9 @@ pub(crate) fn stream(mut cmd: Command, on_line: &mut dyn FnMut(&str)) -> Result<
     }
     let status = child.wait().map_err(spawn_err)?;
     let stdout = reader.join().unwrap_or_default();
+    if stalled {
+        return Err("The operation stopped responding and was cancelled — check the network connection and try again.".into());
+    }
     Ok(GitOutput {
         status: status.code().unwrap_or(-1),
         stdout: String::from_utf8_lossy(&stdout).into_owned(),

@@ -214,42 +214,86 @@ pub struct LineStats {
 }
 
 /// `git diff --numstat` for both sides. Binary files are left out. Untracked
-/// text files (under 512KB) count every line as added.
+/// text files (under 512KB) count every line as added. The three independent
+/// reads (worktree numstat, index numstat, the untracked files) run in
+/// parallel — on a big change set this is the most expensive part of a
+/// refresh, and it scales with cores instead of serializing.
 pub fn line_stats(repo: &Path, untracked: &[FileChange]) -> Result<LineStats, String> {
-    let g = Git::new(repo);
-    let unstaged = g.run(["--no-optional-locks", "diff", "--numstat", "-z", "-M"])?;
-    let staged = g.run([
-        "--no-optional-locks",
-        "diff",
-        "--cached",
-        "--numstat",
-        "-z",
-        "-M",
-    ])?;
+    let (mut unstaged_numstat, mut staged_numstat) = (None, None);
+    let mut untracked_counts: Vec<(String, (u32, u32))> = Vec::new();
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            unstaged_numstat = Some(
+                Git::new(repo)
+                    .run(["--no-optional-locks", "diff", "--numstat", "-z", "-M"])
+                    .map(|o| parse_numstat(&o.stdout)),
+            );
+        });
+        s.spawn(|| {
+            staged_numstat = Some(
+                Git::new(repo)
+                    .run([
+                        "--no-optional-locks",
+                        "diff",
+                        "--cached",
+                        "--numstat",
+                        "-z",
+                        "-M",
+                    ])
+                    .map(|o| parse_numstat(&o.stdout)),
+            );
+        });
+        untracked_counts = count_untracked(repo, untracked);
+    });
     let mut stats = LineStats {
-        unstaged: parse_numstat(&unstaged.stdout),
-        staged: parse_numstat(&staged.stdout),
+        unstaged: unstaged_numstat.expect("scoped thread ran")?,
+        staged: staged_numstat.expect("scoped thread ran")?,
     };
-    for f in untracked {
+    for (path, counts) in untracked_counts {
+        stats.unstaged.insert(path, counts);
+    }
+    Ok(stats)
+}
+
+/// Line counts of untracked files, read off disk — spread across threads
+/// since a big untracked set is exactly when this costs anything. Files
+/// over 512KB or with a NUL in their first 8KB count as binary: no entry.
+fn count_untracked(repo: &Path, untracked: &[FileChange]) -> Vec<(String, (u32, u32))> {
+    let count_one = |f: &FileChange| -> Option<(String, (u32, u32))> {
         let path = repo.join(&f.path);
-        let Ok(meta) = std::fs::metadata(&path) else {
-            continue;
-        };
+        let meta = std::fs::metadata(&path).ok()?;
         if !meta.is_file() || meta.len() > 512 * 1024 {
-            continue;
+            return None;
         }
-        let Ok(bytes) = std::fs::read(&path) else {
-            continue;
-        };
+        let bytes = std::fs::read(&path).ok()?;
         if bytes.iter().take(8192).any(|&b| b == 0) {
-            continue;
+            return None;
         }
         // Same count as `str::lines`: every newline, plus an unterminated tail.
         let lines = bytes.iter().filter(|&&b| b == b'\n').count()
             + usize::from(bytes.last().is_some_and(|&b| b != b'\n'));
-        stats.unstaged.insert(f.path.clone(), (lines as u32, 0));
+        Some((f.path.clone(), (lines as u32, 0)))
+    };
+    // Few files: skip the thread fan-out entirely.
+    if untracked.len() < 24 {
+        return untracked.iter().filter_map(count_one).collect();
     }
-    Ok(stats)
+    let threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+    let chunk = untracked.len().div_ceil(threads);
+    let mut out: Vec<Vec<(String, (u32, u32))>> = Vec::new();
+    std::thread::scope(|s| {
+        let mut handles = Vec::new();
+        for part in untracked.chunks(chunk) {
+            handles.push(s.spawn(move || part.iter().filter_map(count_one).collect::<Vec<_>>()));
+        }
+        for h in handles {
+            out.push(h.join().unwrap_or_default());
+        }
+    });
+    out.into_iter().flatten().collect()
 }
 
 /// Parse `--numstat -z`: `a\tr\tpath\0`, or `a\tr\t\0old\0new\0` for renames.

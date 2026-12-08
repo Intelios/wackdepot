@@ -262,47 +262,17 @@ impl RepoModel {
 
     // ── The commit selection ─────────────────────────────────────────
 
-    /// Every file the Changes group lists, as `(bucket, change)` in one
-    /// sorted run — staged, unstaged and untracked share the list now
-    /// that the checkbox (not the bucket) says what's in the commit. A
-    /// path on both sides of the index (partially staged) appears once,
-    /// under Unstaged so its diff shows the part still pending.
-    pub fn commit_files(&self) -> Vec<(Bucket, FileChange)> {
-        let Some(s) = self.snap.status.as_ref() else {
-            return Vec::new();
-        };
-        let mut out: Vec<(Bucket, FileChange)> = s
-            .unstaged
-            .iter()
-            .map(|f| (Bucket::Unstaged, f.clone()))
-            .chain(s.untracked.iter().map(|f| (Bucket::Untracked, f.clone())))
-            .chain(
-                s.staged
-                    .iter()
-                    .filter(|f| !s.unstaged.iter().any(|u| u.path == f.path))
-                    .map(|f| (Bucket::Staged, f.clone())),
-            )
-            .collect();
-        out.sort_by(|a, b| a.1.path.cmp(&b.1.path));
-        out
-    }
-
-    /// Paths staged AND with worktree changes left — the indeterminate
-    /// checkboxes.
-    pub fn partials(&self) -> HashSet<String> {
-        let Some(s) = self.snap.status.as_ref() else {
-            return HashSet::new();
-        };
-        s.staged
-            .iter()
-            .filter(|f| s.unstaged.iter().any(|u| u.path == f.path))
-            .map(|f| f.path.clone())
-            .collect()
+    /// The Changes list's merged rows plus the path lookups, precomputed
+    /// once per snapshot — every consumer shares this instead of rescanning
+    /// the buckets, which used to make each painted row cost a scan.
+    pub fn files(&self) -> Arc<snapshot::FileIndex> {
+        self.snap.files()
     }
 
     /// How many files the next commit picks up right now.
     pub fn included_count(&self) -> usize {
-        self.commit_files()
+        self.files()
+            .rows
             .iter()
             .filter(|(_, f)| !self.excluded.contains(&f.path))
             .count()
@@ -312,14 +282,14 @@ impl RepoModel {
     /// is checked. The composer names a one-file commit after it.
     pub fn sole_included_file(&self) -> Option<FileChange> {
         let mut only = None;
-        for (_, change) in self.commit_files() {
+        for (_, change) in &self.files().rows {
             if self.excluded.contains(&change.path) {
                 continue;
             }
             if only.is_some() {
                 return None;
             }
-            only = Some(change);
+            only = Some(change.clone());
         }
         only
     }
@@ -514,17 +484,20 @@ impl RepoModel {
         // An exclusion ends when the file stops being a change (a
         // conflicted path was never in it).
         if let Some(s) = self.snap.status.as_ref() {
-            let changed = |p: &String| {
-                s.staged.iter().any(|f| &f.path == p)
-                    || s.unstaged.iter().any(|f| &f.path == p)
-                    || s.untracked.iter().any(|f| &f.path == p)
-            };
-            self.excluded.retain(|p| changed(p));
+            let changed: std::collections::HashSet<&str> = s
+                .staged
+                .iter()
+                .chain(s.unstaged.iter())
+                .chain(s.untracked.iter())
+                .map(|f| f.path.as_str())
+                .collect();
+            self.excluded.retain(|p| changed.contains(p.as_str()));
             // Discarded or committed rows leave the multi-selection, but
             // a conflicted or moved (staged/unstaged) path stays selected
             // by path.
-            self.selected_files
-                .retain(|p| changed(p) || s.conflicted.iter().any(|f| &f.path == p));
+            self.selected_files.retain(|p| {
+                changed.contains(p.as_str()) || s.conflicted.iter().any(|f| &f.path == p)
+            });
         } else {
             self.excluded.clear();
             self.selected_files.clear();
@@ -629,39 +602,16 @@ impl RepoModel {
 
     /// Which bucket of the Changes list `path` sits in, if it's a change.
     pub fn bucket_of(&self, path: &str) -> Option<Bucket> {
-        // Unstaged first: a file staged in part shows its pending side,
-        // matching `commit_files`.
-        if self
-            .snap
-            .bucket(Bucket::Unstaged)
-            .iter()
-            .any(|f| f.path == path)
-        {
-            Some(Bucket::Unstaged)
-        } else if self
-            .snap
-            .bucket(Bucket::Untracked)
-            .iter()
-            .any(|f| f.path == path)
-        {
-            Some(Bucket::Untracked)
-        } else if self
-            .snap
-            .bucket(Bucket::Staged)
-            .iter()
-            .any(|f| f.path == path)
-        {
-            Some(Bucket::Staged)
-        } else if self
-            .snap
-            .bucket(Bucket::Conflicted)
-            .iter()
-            .any(|f| f.path == path)
-        {
-            Some(Bucket::Conflicted)
-        } else {
-            None
+        let files = self.snap.files();
+        if let Some(i) = files.pos.get(path) {
+            // `rows` already encodes the merged-list rule: unstaged first,
+            // a partially staged file reads as its pending side.
+            return Some(files.rows[*i].0);
         }
+        files
+            .conflicts
+            .contains_key(path)
+            .then_some(Bucket::Conflicted)
     }
 
     /// A file row click, with the macOS multi-select conventions:
@@ -783,7 +733,7 @@ impl RepoModel {
             }
             let partials: Vec<String> = paths
                 .iter()
-                .filter(|p| self.partials().contains(*p))
+                .filter(|p| self.files().partials.contains(*p))
                 .cloned()
                 .collect();
             if !partials.is_empty() {
@@ -913,6 +863,7 @@ impl RepoModel {
             github: prev.github.clone(),
             tags: prev.tags.clone(),
             remotes: prev.remotes.clone(),
+            files: std::sync::OnceLock::new(),
         });
         if let Some(sel) = &self.selection {
             self.selection = selection::repair(sel, &prev, &self.snap);

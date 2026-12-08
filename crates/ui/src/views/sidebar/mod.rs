@@ -75,8 +75,9 @@ pub struct SidebarView {
     scroll: ScrollHandle,
     history_scroll: UniformListScrollHandle,
     collapsed: HashSet<Bucket>,
-    /// Where each row sat last layout — the "first" of FLIP.
-    prev_y: HashMap<RowKey, f32>,
+    /// The laid-out Changes rows for the current snapshot — rebuilt only
+    /// when the snapshot or collapsed groups change, never per frame.
+    layout_cache: Option<changes::Layout>,
     /// The row the cursor is over — drives the mounted hover pill (a
     /// `group_hover` reveal can't work: an occluding child un-hovers the
     /// group, and an invisible pill would still eat clicks).
@@ -102,7 +103,7 @@ impl SidebarView {
         let pull_list = cx.new(|cx| crate::views::pulls::PullList::new(pulls.clone(), cx));
         cx.subscribe(&model, |this: &mut Self, _, e: &RepoEvent, cx| match e {
             RepoEvent::Opened => {
-                this.prev_y.clear();
+                this.layout_cache = None;
                 this.seen = false;
                 this.context = None;
                 this.hot = None;
@@ -124,7 +125,7 @@ impl SidebarView {
             scroll: ScrollHandle::new(),
             history_scroll: UniformListScrollHandle::new(),
             collapsed: HashSet::new(),
-            prev_y: HashMap::new(),
+            layout_cache: None,
             hot: None,
             seen: false,
             context: None,

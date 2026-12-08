@@ -51,14 +51,16 @@ impl DiffDoc {
 
     /// Whether hunks and lines of this diff can be staged/discarded.
     /// Conflicted diffs show the file's markers, not a patch — there's
-    /// nothing to apply, only "Mark resolved" on the whole file.
+    /// nothing to apply, only "Mark resolved" on the whole file. Oversized
+    /// diffs were never parsed, so there's no patch text to apply either.
     pub fn stageable(&self) -> bool {
         matches!(self.kind, DocKind::Working { .. })
             && !self.ignore_whitespace
-            && self
-                .file
-                .as_ref()
-                .is_some_and(|f| !f.is_binary && f.status != DiffFileStatus::Conflicted)
+            && self.file.as_ref().is_some_and(|f| {
+                !f.is_binary
+                    && f.status != DiffFileStatus::Conflicted
+                    && f.status != DiffFileStatus::Oversized
+            })
     }
 
     /// Syntax spans for a diff line, from whichever side it lives on.

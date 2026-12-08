@@ -457,13 +457,14 @@ pub fn discard_fully(repo: &Path, path: &str) -> Result<(), String> {
 /// the user picked for it, never a secret `add` of the rest.
 pub fn stage_for_commit(repo: &Path, excluded: &HashSet<String>) -> Result<(), String> {
     let s = crate::status::status(repo)?;
+    let staged_paths: HashSet<&str> = s.staged.iter().map(|f| f.path.as_str()).collect();
     let stage: Vec<String> = s
         .unstaged
         .iter()
         .chain(s.untracked.iter())
         .filter(|f| !excluded.contains(&f.path))
         // Partially staged stays partial — its staged side is the pick.
-        .filter(|f| !s.staged.iter().any(|g| g.path == f.path))
+        .filter(|f| !staged_paths.contains(f.path.as_str()))
         .map(|f| f.path.clone())
         .collect();
     let unstage: Vec<String> = s
@@ -473,10 +474,115 @@ pub fn stage_for_commit(repo: &Path, excluded: &HashSet<String>) -> Result<(), S
         .map(|f| f.path.clone())
         .collect();
     stage_paths(repo, &stage)?;
-    for p in &unstage {
-        unstage_file(repo, p)?;
+    unstage_paths(repo, &unstage)?;
+    Ok(())
+}
+
+/// Unstage several paths in batches, like [`stage_paths`] does for staging.
+/// Falls back to the per-file path (old-git and unborn-HEAD handling) when
+/// a batch refuses outright.
+pub fn unstage_paths(repo: &Path, paths: &[String]) -> Result<(), String> {
+    let g = Git::new(repo);
+    for chunk in paths.chunks(200) {
+        let mut args: Vec<&str> = vec!["restore", "--staged", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        if g.try_run(&args).map(|o| o.ok()).unwrap_or(false) {
+            continue;
+        }
+        for path in chunk {
+            unstage_file(repo, path)?;
+        }
     }
     Ok(())
+}
+
+/// Throw away every listed path's changes, batched: one `git ls-tree` for
+/// the HEAD paths, then `restore --staged --worktree`/`rm --cached` in
+/// 200-path chunks instead of the 2–4 subprocesses per file
+/// [`discard_fully`] costs. Untracked work still moves to the trash folder,
+/// never a hard delete. A batch that git refuses falls back to the
+/// per-file path, and one file's failure doesn't stop the rest — the first
+/// error comes back after everything else went.
+pub fn discard_batch(repo: &Path, paths: &[String]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+    let g = Git::new(repo);
+    let head_tree = g
+        .try_run(["ls-tree", "-r", "--name-only", "-z", "HEAD"])
+        .ok()
+        .filter(|o| o.ok())
+        .map(|o| {
+            o.stdout
+                .split('\0')
+                .filter(|p| !p.is_empty())
+                .map(str::to_string)
+                .collect::<HashSet<String>>()
+        })
+        .unwrap_or_default();
+    let mut restore: Vec<String> = Vec::new();
+    let mut uncache_then_trash: Vec<String> = Vec::new();
+    for path in paths {
+        if head_tree.contains(path) {
+            restore.push(path.clone());
+        } else {
+            uncache_then_trash.push(path.clone());
+        }
+    }
+    let mut first_err: Option<String> = None;
+    let mut note = |r: Result<(), String>| {
+        if let Err(e) = r
+            && first_err.is_none()
+        {
+            first_err = Some(e);
+        }
+    };
+
+    // Tracked in HEAD: drop index and worktree changes back to HEAD.
+    // `--ignore-unmatch` keeps files already clean from failing the batch.
+    let mut restore_failed: Vec<String> = Vec::new();
+    for chunk in restore.chunks(200) {
+        let mut args: Vec<&str> = vec![
+            "restore",
+            "--staged",
+            "--worktree",
+            "--ignore-unmatch",
+            "--",
+        ];
+        args.extend(chunk.iter().map(String::as_str));
+        if g.try_run(&args).map(|o| o.ok()).unwrap_or(false) {
+            continue;
+        }
+        restore_failed.extend(chunk.iter().cloned());
+    }
+    for path in &restore_failed {
+        note(discard_fully(repo, path));
+    }
+
+    // Not in HEAD (untracked or only staged): drop any index entry, then
+    // move the worktree file to the trash folder. Files whose batch fails
+    // go through the full per-file path instead.
+    let mut rm_failed: Vec<String> = Vec::new();
+    for chunk in uncache_then_trash.chunks(200) {
+        let mut args: Vec<&str> = vec!["rm", "-q", "-f", "--cached", "--ignore-unmatch", "--"];
+        args.extend(chunk.iter().map(String::as_str));
+        if g.try_run(&args).map(|o| o.ok()).unwrap_or(false) {
+            continue;
+        }
+        rm_failed.extend(chunk.iter().cloned());
+    }
+    for path in uncache_then_trash.iter().filter(|p| !rm_failed.contains(p)) {
+        if repo.join(path).exists() || repo.join(path).is_symlink() {
+            note(trash_file(repo, path).map(|_| ()));
+        }
+    }
+    for path in &rm_failed {
+        note(discard_fully(repo, path));
+    }
+    match first_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
 }
 
 /// Move an untracked file (or directory) out of the working tree into
@@ -1070,5 +1176,57 @@ mod tests {
         }
         stage_paths(dir.path(), &paths).unwrap();
         assert_eq!(staged_names(dir.path()).len(), 450);
+    }
+
+    #[test]
+    fn unstage_paths_batches() {
+        let (dir, _g) = temp_repo();
+        write_file(dir.path(), "a.txt", "1\n");
+        stage_all(dir.path()).unwrap();
+        commit(dir.path(), "init", "").unwrap();
+        let paths: Vec<String> = (0..5).map(|i| format!("u{i}.txt")).collect();
+        for p in &paths {
+            write_file(dir.path(), p, "x\n");
+        }
+        stage_paths(dir.path(), &paths).unwrap();
+        assert_eq!(staged_names(dir.path()).len(), 5);
+        unstage_paths(dir.path(), &paths).unwrap();
+        assert!(staged_names(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn discard_batch_covers_every_kind() {
+        let (dir, _g) = temp_repo();
+        write_file(dir.path(), "tracked.txt", "orig\n");
+        write_file(dir.path(), "gone.txt", "orig\n");
+        stage_all(dir.path()).unwrap();
+        commit(dir.path(), "init", "").unwrap();
+
+        // Modified in the worktree only, staged-only-new, untracked.
+        write_file(dir.path(), "tracked.txt", "dirty\n");
+        write_file(dir.path(), "staged_new.txt", "new\n");
+        stage_file(dir.path(), "staged_new.txt").unwrap();
+        write_file(dir.path(), "loose.txt", "temp\n");
+
+        let paths = vec![
+            "tracked.txt".to_string(),
+            "staged_new.txt".to_string(),
+            "loose.txt".to_string(),
+        ];
+        discard_batch(dir.path(), &paths).unwrap();
+
+        assert_eq!(read_file(dir.path(), "tracked.txt"), "orig\n");
+        assert!(!dir.path().join("staged_new.txt").exists());
+        assert!(!dir.path().join("loose.txt").exists());
+        let s = status(dir.path()).unwrap();
+        assert!(s.staged.is_empty() && s.unstaged.is_empty() && s.untracked.is_empty());
+
+        // A big batch stays correct across chunk boundaries.
+        let many: Vec<String> = (0..250).map(|i| format!("m{i}.txt")).collect();
+        for p in &many {
+            write_file(dir.path(), p, "x\n");
+        }
+        discard_batch(dir.path(), &many).unwrap();
+        assert!(status(dir.path()).unwrap().untracked.is_empty());
     }
 }

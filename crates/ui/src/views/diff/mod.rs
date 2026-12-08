@@ -1202,6 +1202,7 @@ impl DiffCard {
                 t.pill(),
                 t.text_soft,
             )),
+            DiffFileStatus::Oversized => Some(("Too large".to_string(), t.pill(), t.text_soft)),
             DiffFileStatus::Conflicted => {
                 Some(("Conflicted".to_string(), t.sem.warning_bg, t.sem.warning))
             }
@@ -1761,6 +1762,18 @@ impl DiffCard {
         };
         if file.status == DiffFileStatus::Conflicted {
             return self.conflicted_body(file, cx);
+        }
+        if file.status == DiffFileStatus::Oversized {
+            return div()
+                .size_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(
+                    empty_state("file", "This diff is too large to show")
+                        .body("The file itself is fine — its changes are just bigger than WackDepot renders. Open it in your editor to look through them."),
+                )
+                .into_any_element();
         }
         if file.is_binary {
             let images = &self.doc.as_ref().unwrap().images;

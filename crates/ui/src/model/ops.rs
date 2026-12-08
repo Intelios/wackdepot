@@ -287,7 +287,7 @@ impl RepoModel {
             return;
         }
         let was_out = self.excluded.remove(&path);
-        if self.partials().contains(&path) {
+        if self.files().partials.contains(&path) {
             self.optimistic_toggle(&path, bucket, cx);
             self.run(
                 BusyOp::Other("Staging"),
@@ -313,7 +313,7 @@ impl RepoModel {
     pub fn set_all_included(&mut self, include: bool, cx: &mut Context<Self>) {
         if include {
             self.excluded.clear();
-            let partials: Vec<String> = self.partials().into_iter().collect();
+            let partials: Vec<String> = self.files().partials.iter().cloned().collect();
             // Files staged only in part need their rest staged before
             // they read as checked.
             if !partials.is_empty() {
@@ -329,8 +329,8 @@ impl RepoModel {
                 );
             }
         } else {
-            for (_, f) in self.commit_files() {
-                self.excluded.insert(f.path);
+            for (_, f) in &self.files().rows {
+                self.excluded.insert(f.path.clone());
             }
         }
         cx.emit(RepoEvent::Snapshot);
@@ -574,13 +574,10 @@ impl RepoModel {
             ConfirmAction::DiscardFiles { tracked, untracked } => self.run(
                 BusyOp::Other("Discarding"),
                 move |r, _| {
-                    for path in &tracked {
-                        stage::discard_fully(r, path)?;
-                    }
-                    for path in &untracked {
-                        stage::trash_file(r, path)?;
-                    }
-                    let n = tracked.len() + untracked.len();
+                    let all: Vec<String> =
+                        tracked.iter().chain(untracked.iter()).cloned().collect();
+                    stage::discard_batch(r, &all)?;
+                    let n = all.len();
                     Ok(Done::toast(format!(
                         "Discarded {n} file{}.",
                         if n == 1 { "" } else { "s" }
@@ -605,14 +602,14 @@ impl RepoModel {
                     // Everything except conflicts — a conflicted path
                     // can't be restored, and trashing it would lose the
                     // merge's work.
-                    for f in s
+                    let paths: Vec<String> = s
                         .staged
                         .iter()
                         .chain(s.unstaged.iter())
                         .chain(s.untracked.iter())
-                    {
-                        stage::discard_fully(r, &f.path)?;
-                    }
+                        .map(|f| f.path.clone())
+                        .collect();
+                    stage::discard_batch(r, &paths)?;
                     Ok(Done::toast("All changes discarded."))
                 },
                 cx,
